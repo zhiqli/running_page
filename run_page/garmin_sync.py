@@ -5,13 +5,16 @@ Copy most code from https://github.com/cyberjunky/python-garminconnect
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import sys
 import time
 import traceback
 import zipfile
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
+from pathlib import Path
 
 import aiofiles
 import cloudscraper
@@ -260,14 +263,71 @@ async def download_garmin_data(client, activity_id, file_type="gpx"):
         traceback.print_exc()
 
 
-async def get_activity_id_list(client, start=0):
-    activities = await client.get_activities(start, 100)
-    if len(activities) > 0:
-        ids = list(map(lambda a: str(a.get("activityId", "")), activities))
-        print("Syncing Activity IDs")
-        return ids + await get_activity_id_list(client, start + 100)
-    else:
-        return []
+POOL_SWIMMING_TYPES = {"lap_swimming", "indoor_swimming", "pool_swimming"}
+SWIMMING_TYPES = POOL_SWIMMING_TYPES | {"swimming", "open_water_swimming"}
+
+
+def activity_type(activity):
+    return (activity.get("activityType") or {}).get("typeKey")
+
+
+async def get_activity_list(client):
+    activities = []
+    while True:
+        page = await client.get_activities(len(activities), 100)
+        if not page:
+            return activities
+        activities.extend(page)
+
+
+def add_swimming_summaries(json_file, summaries):
+    if not summaries:
+        return
+
+    path = Path(json_file)
+    activities = json.loads(path.read_text(encoding="utf-8"))
+    known_ids = {activity["run_id"] for activity in activities}
+    original_count = len(activities)
+
+    for summary in summaries:
+        try:
+            start = datetime.fromisoformat(summary["startTimeGMT"])
+            local = datetime.fromisoformat(
+                summary.get("startTimeLocal") or summary["startTimeGMT"]
+            )
+        except (KeyError, TypeError, ValueError):
+            logger.warning("Skipping swim summary with an invalid start time")
+            continue
+        if start.tzinfo is None:
+            start = start.replace(tzinfo=timezone.utc)
+        run_id = int(start.timestamp() * 1000)
+        if run_id in known_ids:
+            continue
+
+        seconds = summary.get("movingDuration") or summary.get("duration") or 0
+        activities.append({
+            "run_id": run_id,
+            "name": summary.get("activityName") or "游泳",
+            "type": "swimming",
+            "subtype": activity_type(summary),
+            "start_date": start.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+            "start_date_local": local.strftime("%Y-%m-%d %H:%M:%S"),
+            "distance": summary.get("distance") or 0,
+            "moving_time": str(timedelta(seconds=round(seconds))),
+            "average_heartrate": summary.get("averageHR"),
+            "average_speed": summary.get("averageSpeed") or 0,
+            "elevation_gain": summary.get("elevationGain"),
+            "summary_polyline": "",
+            "location_country": "",
+            "streak": 0,
+        })
+        known_ids.add(run_id)
+
+    added = len(activities) - original_count
+    print(f"Added {added} swimming summaries")
+    if added:
+        activities.sort(key=lambda activity: activity["start_date_local"])
+        path.write_text(json.dumps(activities), encoding="utf-8")
 
 
 async def gather_with_concurrency(n, tasks):
@@ -285,13 +345,33 @@ def get_downloaded_ids(folder):
 
 
 async def download_new_activities(
-    secret_string, auth_domain, downloaded_ids, is_only_running, folder, file_type
+    secret_string,
+    auth_domain,
+    downloaded_ids,
+    is_only_running,
+    folder,
+    file_type,
+    swimming_summaries=None,
 ):
     client = Garmin(secret_string, auth_domain, is_only_running)
     # because I don't find a para for after time, so I use garmin-id as filename
     # to find new run to generage
-    activity_ids = await get_activity_id_list(client)
-    to_generate_garmin_ids = list(set(activity_ids) - set(downloaded_ids))
+    activities = await get_activity_list(client)
+    if swimming_summaries is not None:
+        swimming_summaries.extend(
+            activity for activity in activities if activity_type(activity) in SWIMMING_TYPES
+        )
+        # Pool sessions can lack a GPX track. Export them from their activity summaries.
+        activities = [
+            activity
+            for activity in activities
+            if activity_type(activity) not in POOL_SWIMMING_TYPES
+        ]
+
+    activity_ids = {
+        str(activity["activityId"]) for activity in activities if activity.get("activityId")
+    }
+    to_generate_garmin_ids = list(activity_ids.difference(downloaded_ids))
     print(f"{len(to_generate_garmin_ids)} new activities to be downloaded")
 
     to_generate_garmin_id2title = {}
@@ -375,6 +455,7 @@ if __name__ == "__main__":
         # merge downloaded_ids:list
         downloaded_ids = list(set(downloaded_ids + downloaded_gpx_ids))
 
+    swimming_summaries = [] if file_type == "gpx" and not is_only_running else None
     loop = asyncio.get_event_loop()
     future = asyncio.ensure_future(
         download_new_activities(
@@ -384,6 +465,7 @@ if __name__ == "__main__":
             is_only_running,
             folder,
             file_type,
+            swimming_summaries=swimming_summaries,
         )
     )
     loop.run_until_complete(future)
@@ -400,3 +482,4 @@ if __name__ == "__main__":
     make_activities_file(
         SQL_FILE, folder, JSON_FILE, file_suffix=file_type, activity_title_dict=id2title
     )
+    add_swimming_summaries(JSON_FILE, swimming_summaries)
